@@ -12116,8 +12116,22 @@ def main():
         """Round the corners and clamp the minimum size. No aspect lock:
         width is fixed by the design, height follows the content."""
         user32 = ctypes.windll.user32
+        # pywebview builds the form on its own thread, and with hidden=True
+        # it shows and immediately hides the finished window once. Doing our
+        # own setup as soon as the handle existed meant that hide could land
+        # after our show and put the window away for good: the app kept
+        # running with nothing on screen, and only clicking the exe again
+        # started over. before_show is raised right before that show/hide
+        # pair, so wait for it and let the pair finish before taking over.
+        pre = getattr(getattr(window, "events", None), "before_show", None)
+        if pre is not None:
+            try:
+                pre.wait(15.0)
+            except Exception:
+                pass
+            time.sleep(0.25)
         hwnd = 0
-        for _ in range(100):
+        for _ in range(200):
             hwnd = user32.FindWindowW(None, "Steering Assist")
             if hwnd:
                 break
