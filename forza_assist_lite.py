@@ -1435,9 +1435,13 @@ class Assist:
         # points against the correction takes authority away; the driver
         # steering along with it keeps all of it. Input that genuinely
         # opposes is still handled, further down, by the yield.
+        # CarX-style override (0 = the ordinary yielding assist, 1 = the
+        # automatic countersteer takes the wheel in a slide): the opposing
+        # stick loses its say over the countersteer and the yield is off.
+        ov = 1.0 if c.get("carx_override") else 0.0
         want = -math.copysign(1.0, slip_pred) if slip_pred else 0.0
         against = clamp(-stick_x * want, 0.0, 1.0)
-        authority = max(0.0, 1.0 - against * against)
+        authority = max(0.0, 1.0 - against * against * (1.0 - ov))
         gyro_force = -self._yaw_f * c["gyro"] * self._slide
 
         gain = (c["counter_gain"] if self.strength_override is None
@@ -1464,7 +1468,7 @@ class Assist:
                   if abs(corr) > 1e-6 else 0.0)
         a_y = 1.0 - math.exp(-dt / YIELD_TAU)
         self._oppose_f += a_y * (oppose - self._oppose_f)
-        corr *= 1.0 - YIELD_STRENGTH * self._oppose_f
+        corr *= 1.0 - YIELD_STRENGTH * self._oppose_f * (1.0 - ov)
         corr = clamp(corr, -1.0, 1.0)
 
         lag = c["steer_lag"]
@@ -1479,7 +1483,11 @@ class Assist:
                 * dt)
         self._corr = clamp(self._corr_lag, self._corr - slew, self._corr + slew)
 
-        self.angle = clamp(stick_x + self._corr, -1.0, 1.0)
+        # In override mode a stick held into the slide is let go of as the
+        # slide builds, so the countersteer above is what reaches the wheels;
+        # a stick steering along with it still adds as usual.
+        stick_out = stick_x * (1.0 - ov * self._slide * against)
+        self.angle = clamp(stick_out + self._corr, -1.0, 1.0)
         if not math.isfinite(self.angle):
             self.angle = 0.0
         slip_tires = math.copysign(
@@ -1541,6 +1549,11 @@ DEFAULTS = {
     "win_h": 0,
     "steer_in_general": False,
     "car_detect": True,
+    # CarX-style override: while sliding, the stick pushed into the slide is
+    # ignored and the automatic countersteer neither loses authority nor
+    # yields, so the car countersteers itself even when the driver keeps
+    # holding the wrong way. Off is the ordinary yielding assist.
+    "carx_override": False,
     # the driver's own strength per kind of car, as the slider shows it
     "car_strength": {},
     # the kind of car last driven: the slider's room until the next one
@@ -2713,10 +2726,14 @@ def preset_name(raw) -> str:
     if not isinstance(raw, str):
         return ""
     return " ".join(raw.split())[:PRESET_NAME_MAX].strip()
-PROFILE_ORDER = ("custom", "default") + SLOT_KEYS
+PROFILE_ORDER = ("custom", "default", "carx") + SLOT_KEYS
 
 PROFILES = {
     "default": {"counter_gain": 54.0, "gyro": 0.375, "steer_curve": 2.0, "reaction": 0.5, "min_speed": 10.0},
+    # CarX-style starting point: strong countersteer and yaw damping, a
+    # direct stick and help from walking pace. Meant to be used with
+    # carx_override (set_profile turns it on and Auto car adjust off).
+    "carx": {"counter_gain": 90.0, "gyro": 0.6, "steer_curve": 1.2, "reaction": 1.0, "min_speed": 2.0},
 }
 YIELD_MODES = ("pulse", "hold", "off")
 
@@ -2741,7 +2758,8 @@ def sanitize_config(cfg: dict) -> dict:
         cfg[key] = clamp(v, lo, hi) if math.isfinite(v) else float(DEFAULTS[key])
     for key in ("enabled", "auto_hide", "telemetry_seen", "setup_done",
                 "rumble", "steer_in_general",
-                "mirror_all_buttons", "tour_seen", "car_detect"):
+                "mirror_all_buttons", "tour_seen", "car_detect",
+                "carx_override"):
         cfg[key] = bool(cfg.get(key, DEFAULTS[key]))
     for key in ("btn_handbrake", "btn_clutch"):
         try:
@@ -4027,6 +4045,7 @@ class Bridge:
         self._rumble_target = (0.0, 0.0)
         self._rumble_last = (0.0, 0.0)
         self._rumble_t = float("-inf")
+        self._rumble_note_t = float("-inf")
         self._yield_until = 0.0
         self.buttons = 0
         self.capture = False
@@ -4073,6 +4092,19 @@ class Bridge:
         r.wButtons = 0
         r.bLeftTrigger = r.bRightTrigger = 0
         r.sThumbLX = r.sThumbLY = r.sThumbRX = r.sThumbRY = 0
+
+    def _on_game_rumble(self, large: int, small: int) -> None:
+        """What the game asked the virtual pad to do, kept for the physical
+        one. Nonzero values leave a line in the event log (at most every few
+        seconds), so it can be told whether the game talks to our pad at all
+        when the controller stays still."""
+        self._game_rumble = (large / 255.0, small / 255.0)
+        if large or small:
+            now = time.monotonic()
+            if now - getattr(self, "_rumble_note_t", float("-inf")) >= 5.0:
+                self._rumble_note_t = now
+                self._note("game rumble: large %d, small %d"
+                           % (large, small))
 
     @staticmethod
     def _quantize_rumble(v: float) -> float:
@@ -4763,7 +4795,7 @@ class Bridge:
             if RUMBLE_FORWARD:
                 def on_rumble(client, target, large_motor, small_motor,
                               led_number, user_data):
-                    self._game_rumble = (large_motor / 255.0, small_motor / 255.0)
+                    self._on_game_rumble(large_motor, small_motor)
                 pad.register_notification(callback_function=on_rumble)
 
             self.telemetry.start()
@@ -5032,6 +5064,9 @@ TR = {
         "car_detect_hint": "Sets the assist strength for the car you are in: 40 to 50 on rear-wheel drive, 25 to 35 on Formula Drift cars, and the slider then covers only those ten points. Where you leave it is kept for that kind of car. On all-wheel drive the strength also eases off at shallow angles and on the way out of a slide, where the front axle straightens the car by itself. Switch this off to use the whole range.",
         "mirror_all_buttons": 'Release all buttons',
         "mirror_all_buttons_hint": 'Turn this on if gears, camera or menu buttons stopped working while the assist runs. Turn it off again if a single press starts arriving twice.',
+        "rumble": "Controller vibration",
+        "rumble_hint": "Passes the vibration the game sends to your controller. Off: the controller stays still.",
+        "rumble_info": 'Controller vibration. When on, what the game sends to the virtual pad is passed on to your controller (about 12 times a second, in steps, so the pad\'s input keeps up). Off by default: the app never shakes the pad on its own.',
         "st_waiting": 'Waiting',
         "st_ingame": "In game",
         "st_inmenu": "In menu",
@@ -5043,6 +5078,7 @@ TR = {
         "profile_hint": 'Default, and up to three presets of your own. + saves the sliders under a name, and whatever you change while one of yours is picked is kept in it.',
         "prof_default": "Default",
         "prof_custom": "Custom",
+        "prof_carx": "CarX",
         "wipe_sec": 'Uninstall',
         "wipe_row": 'Remove all components and app data',
         "wipe_btn": 'Remove',
@@ -5072,7 +5108,10 @@ TR = {
         "order_text": 'If the assist wasn’t working properly,\ntry to unplug your controller\nand plug it back in, the game finds it\nagain without being restarted.',
         "nopad_title": 'Controller not found',
         "counter_gain_info": 'How hard the assist countersteers once the rear steps out. Higher catches a slide sooner and harder, up to full lock; lower leaves more of the slide to you. With Auto on, it is set for each car.',
-        "car_detect_info": 'Sets the assist strength for the car you are in and narrows the slider to the range that suits its kind – rear-wheel drive, all-wheel drive or Formula Drift. Where you leave it is kept for that kind of car. Switch it off to use the whole range.',
+        "car_detect_info": 'Sets the assist strength for the car you are in and narrows the slider to the range that suits its kind — rear-wheel drive, all-wheel drive or Formula Drift. Where you leave it is kept for that kind of car. Switch it off to use the whole range.',
+        "carx_override": "CarX-style override",
+        "carx_override_hint": "In a slide, the automatic countersteer takes the wheel: stick held into the slide is ignored and the assist no longer yields, like CarX's steering assist. Off: it steps aside when you steer against it.",
+        "carx_override_info": 'CarX-style override. While sliding, the assist stops yielding and ignores the stick pointing into the slide, so the car countersteers itself even if you keep holding the wrong way; steering along with the countersteer still adds. Outside a slide nothing changes.',
         "gyro_info": 'Calms the car’s rotation like a shock absorber: the faster the car starts to spin, the harder the assist leans against it. Higher keeps the car steadier and stops snap oversteer; lower leaves the slide livelier.',
         "steer_curve_info": 'Works only in a slide. Widens the middle of the stick, so small movements make finer corrections while you drift. Higher gives more precision around the centre; lower makes the stick more direct.',
         "reaction_info": 'How the assist treats your own corrections mid-slide. At 100 they pass through instantly; towards 0 the assist smooths twitchy micro-steering into a calmer line.',
@@ -5209,6 +5248,9 @@ TR = {
         "car_detect_hint": "Подбирает силу ассиста под машину: 40–50 для заднего привода, 25–35 для машин Formula Drift — и весь ползунок становится этими десятью пунктами. Положение запоминается для этого типа машин. На полном приводе сила ещё и снижается на малых углах и на выходе из заноса, где передняя ось сама выпрямляет машину. Выключите, чтобы пользоваться всей шкалой.",
         "mirror_all_buttons": 'Освободить все кнопки',
         "mirror_all_buttons_hint": 'Включите, если при работающем ассисте перестали работать передачи, камера или кнопки меню. Выключите обратно, если одно нажатие стало срабатывать дважды.',
+        "rumble": "Вибрация контроллера",
+        "rumble_hint": "Передаёт вибрацию игры на ваш контроллер. Выкл.: контроллер молчит.",
+        "rumble_info": 'Вибрация контроллера. Когда включено, то, что игра отправляет виртуальному паду, передаётся вашему контроллеру (около 12 раз в секунду, ступенями, чтобы ввод пада не страдал). По умолчанию выключено: приложение никогда не трясёт пад само по себе.',
         "st_waiting": 'Ожидание',
         "st_ingame": "В игре",
         "st_inmenu": "В меню",
@@ -5220,6 +5262,7 @@ TR = {
         "profile_hint": '«Обычный» и до трёх своих пресетов. «+» сохраняет ползунки под именем, а всё, что ты меняешь на своём пресете, в нём и остаётся.',
         "prof_default": "Обычный",
         "prof_custom": "Свой",
+        "prof_carx": "CarX",
         "wipe_sec": 'Удаление',
         "wipe_row": 'Удалить все компоненты и данные приложения',
         "wipe_btn": 'Удалить',
@@ -5250,6 +5293,9 @@ TR = {
         "nopad_title": 'Геймпад не найден',
         "counter_gain_info": 'Насколько сильно ассист контрит, когда машину заносит. Выше — занос ловится раньше и жёстче, вплоть до полного выворота; ниже — больше заноса остаётся вам. С Auto значение подбирается под каждую машину.',
         "car_detect_info": 'Подбирает силу ассиста под машину, в которой вы едете, и сужает ползунок до диапазона, подходящего её типу, — задний привод, полный привод или Formula Drift. Выбранное значение запоминается для этого типа машин. Выключите, чтобы пользоваться всей шкалой.',
+        "carx_override": "Перехват в стиле CarX",
+        "carx_override_hint": "В заносе автоматическое контрруление забирает руль: стик, направленный внутрь заноса, игнорируется, а ассист больше не уступает — как steering assist в CarX. Выкл.: ассист отступает, когда вы рулите против.",
+        "carx_override_info": 'Перехват в стиле CarX. В заносе ассист перестаёт уступать и игнорирует стик, направленный внутрь заноса, поэтому машина сама контррулит, даже если вы продолжаете держать не в ту сторону; подруливание вместе с контррулением по-прежнему складывается. Вне заноса ничего не меняется.',
         "gyro_info": 'Гасит вращение машины, как амортизатор: чем быстрее её начинает крутить, тем сильнее ассист ей противостоит. Выше — машина устойчивее и не срывается резко; ниже — занос живее.',
         "steer_curve_info": 'Работает только в заносе. Расширяет центр стика, чтобы мелкие движения давали более точные поправки в дрифте. Выше — точнее у центра, ниже — стик отзывчивее.',
         "reaction_info": 'Как ассист обращается с вашими поправками в заносе. На 100 они проходят мгновенно; ближе к 0 ассист сглаживает дёрганые микродвижения стиком.',
@@ -5386,6 +5432,9 @@ TR = {
         "car_detect_hint": "Stellt die Assistenzstärke passend zum Auto ein: 40 bis 50 bei Heckantrieb, 25 bis 35 bei Formula-Drift-Autos, und der Regler umfasst dann nur diese zehn Punkte. Die Stellung wird für diese Art von Auto gemerkt. Bei Allradantrieb nimmt sie außerdem bei kleinen Winkeln und beim Herausfahren aus dem Drift ab, wo die Vorderachse das Auto von selbst geraderichtet. Ausschalten, um den ganzen Bereich zu nutzen.",
         "mirror_all_buttons": 'Alle Tasten freigeben',
         "mirror_all_buttons_hint": 'Einschalten, wenn Gänge, Kamera oder Menütasten bei laufender Assistenz nicht mehr reagieren. Wieder ausschalten, wenn ein Druck doppelt ankommt.',
+        "rumble": "Controllervibration",
+        "rumble_hint": "Gibt die Vibration des Spiels an deinen Controller weiter. Aus: Der Controller bleibt still.",
+        "rumble_info": 'Controllervibration. Wenn an, wird das, was das Spiel an das virtuelle Pad sendet, an deinen Controller weitergegeben (etwa 12-mal pro Sekunde, in Stufen, damit die Eingabe des Pads nicht leidet). Standardmäßig aus: Die App lässt das Pad nie von sich aus vibrieren.',
         "st_waiting": 'Wartet',
         "st_ingame": 'Im Spiel',
         "st_inmenu": 'Im Menü',
@@ -5397,6 +5446,7 @@ TR = {
         "profile_hint": 'Standard und bis zu drei eigene Vorgaben. + sichert die Regler unter einem Namen, und was du an einer eigenen Vorgabe änderst, bleibt in ihr.',
         "prof_default": "Standard",
         "prof_custom": "Eigenes",
+        "prof_carx": "CarX",
         "wipe_sec": 'Deinstallation',
         "wipe_row": 'Alle Komponenten und App-Daten entfernen',
         "wipe_btn": 'Entfernen',
@@ -5427,6 +5477,9 @@ TR = {
         "nopad_title": 'Controller nicht gefunden',
         "counter_gain_info": 'Wie stark der Assist gegenlenkt, sobald das Heck ausbricht. Höher fängt einen Drift früher und kräftiger ab, bis zum vollen Einschlag; niedriger lässt dir mehr vom Drift. Mit Auto wird der Wert für jedes Auto gesetzt.',
         "car_detect_info": 'Stellt die Assist-Stärke für das Auto ein, in dem du sitzt, und engt den Regler auf den passenden Bereich für seine Art ein – Heckantrieb, Allrad oder Formula Drift. Deine Einstellung wird für diese Art Auto gemerkt. Schalte es aus, um den ganzen Bereich zu nutzen.',
+        "carx_override": "CarX-Übernahme",
+        "carx_override_hint": "Im Drift übernimmt das automatische Gegenlenken das Ruder: Der Stick in den Drift hinein wird ignoriert und der Assist gibt nicht mehr nach – wie der Steering Assist von CarX. Aus: Er weicht zurück, wenn du gegenlenkst.",
+        "carx_override_info": 'Übernahme im CarX-Stil. Im Drift gibt der Assist nicht mehr nach und ignoriert den Stick, der in den Drift zeigt – das Auto lenkt also von selbst gegen, auch wenn du weiter in die falsche Richtung hältst; Mitlenken in Gegenlenk-Richtung zählt weiterhin. Außerhalb eines Drifts ändert sich nichts.',
         "gyro_info": 'Dämpft die Drehung des Autos wie ein Stoßdämpfer: Je schneller es sich zu drehen beginnt, desto stärker hält der Assist dagegen. Höher hält das Auto ruhiger, niedriger lässt den Drift lebendiger.',
         "steer_curve_info": 'Wirkt nur im Drift. Verbreitert die Mitte des Sticks, damit kleine Bewegungen feinere Korrekturen ergeben. Höher ist präziser um die Mitte, niedriger direkter.',
         "reaction_info": 'Wie der Assist mit deinen eigenen Korrekturen im Drift umgeht. Bei 100 gehen sie sofort durch; Richtung 0 glättet der Assist hektisches Mikrolenken.',
@@ -5563,6 +5616,9 @@ TR = {
         "car_detect_hint": "Règle la force de l'assistant selon la voiture : 40 à 50 en propulsion, 25 à 35 sur les voitures Formula Drift, et le curseur ne couvre alors que ces dix points. Sa position est gardée pour ce type de voiture. En transmission intégrale, elle diminue aussi aux petits angles et en sortie de glisse, là où l'essieu avant redresse la voiture tout seul. Désactivez pour utiliser toute la plage.",
         "mirror_all_buttons": 'Libérer tous les boutons',
         "mirror_all_buttons_hint": "À activer si les vitesses, la caméra ou les boutons de menu ne répondent plus quand l'assistance tourne. À désactiver si un appui arrive deux fois.",
+        "rumble": "Vibration de la manette",
+        "rumble_hint": "Transmet la vibration du jeu à votre manette. Off : la manette reste immobile.",
+        "rumble_info": "Vibration de la manette. Activée, ce que le jeu envoie à la manette virtuelle est transmis à votre manette (environ 12 fois par seconde, par paliers, pour que la saisie de la manette suive). Désactivée par défaut : l'assistance ne fait jamais vibrer la manette d'elle-même.",
         "st_waiting": 'Attente',
         "st_ingame": 'En jeu',
         "st_inmenu": 'Dans le menu',
@@ -5574,6 +5630,7 @@ TR = {
         "profile_hint": 'Défaut, et jusqu\'à trois préréglages à toi. + enregistre les curseurs sous un nom, et ce que tu changes sur l\'un des tiens y reste.',
         "prof_default": "Défaut",
         "prof_custom": "Perso",
+        "prof_carx": "CarX",
         "wipe_sec": 'Désinstallation',
         "wipe_row": 'Supprimer tous les composants et les données',
         "wipe_btn": 'Supprimer',
@@ -5604,6 +5661,9 @@ TR = {
         "nopad_title": 'Manette introuvable',
         "counter_gain_info": 'La force du contre-braquage dès que l’arrière décroche. Plus haut, la glisse est rattrapée plus tôt et plus fort, jusqu’au braquage complet ; plus bas, elle vous est davantage laissée. Avec Auto, la valeur est réglée pour chaque voiture.',
         "car_detect_info": 'Règle la force de l’assistance pour la voiture que vous conduisez et réduit le curseur à la plage adaptée à son type : propulsion, transmission intégrale ou Formula Drift. Votre réglage est gardé pour ce type de voiture. Désactivez-le pour utiliser toute la plage.',
+        "carx_override": "Reprise style CarX",
+        "carx_override_hint": "En glisse, le contre-braquage automatique prend le volant : le stick pointé vers l'intérieur de la glisse est ignoré et l'assistance ne cède plus, comme le steering assist de CarX. Off : elle s'efface quand vous braquez contre.",
+        "carx_override_info": 'Reprise style CarX. En glisse, l’assistance ne cède plus et ignore le stick pointé vers l’intérieur de la glisse : la voiture contre-braque d’elle-même même si vous tenez le mauvais côté ; braquer dans le sens du contre-braquage s’ajoute toujours. Hors glisse, rien ne change.',
         "gyro_info": 'Amortit la rotation de la voiture comme un amortisseur : plus elle commence à tourner vite, plus l’assistance s’y oppose. Plus haut, la voiture reste stable ; plus bas, la glisse est plus vive.',
         "steer_curve_info": 'Agit seulement en glisse. Élargit le centre du stick pour que les petits mouvements donnent des corrections plus fines. Plus haut, plus précis au centre ; plus bas, plus direct.',
         "reaction_info": 'Comment l’assistance traite vos propres corrections en glisse. À 100, elles passent aussitôt ; vers 0, l’assistance lisse les micro-corrections nerveuses.',
@@ -5740,6 +5800,9 @@ TR = {
         "car_detect_hint": "Ajusta la fuerza del asistente al coche: 40 a 50 con tracción trasera, 25 a 35 en los coches Formula Drift, y el deslizador cubre entonces solo esos diez puntos. La posición se recuerda para ese tipo de coche. Con tracción total, además se suaviza en ángulos pequeños y al salir del derrape, donde el eje delantero endereza el coche solo. Desactívalo para usar todo el rango.",
         "mirror_all_buttons": 'Liberar todos los botones',
         "mirror_all_buttons_hint": 'Actívalo si las marchas, la cámara o los botones de menú dejan de funcionar con la asistencia activa. Desactívalo si una pulsación llega dos veces.',
+        "rumble": "Vibración del mando",
+        "rumble_hint": "Pasa la vibración del juego a tu mando. Apagado: el mando se queda quieto.",
+        "rumble_info": 'Vibración del mando. Activada, lo que el juego envía al mando virtual se pasa a tu mando (unas 12 veces por segundo, por escalones, para que la entrada del mando no se resienta). Desactivada por defecto: el asistente nunca hace vibrar el mando por su cuenta.',
         "st_waiting": 'Esperando',
         "st_ingame": 'En el juego',
         "st_inmenu": 'En el menú',
@@ -5751,6 +5814,7 @@ TR = {
         "profile_hint": 'Normal, y hasta tres ajustes propios. + guarda los deslizadores con un nombre, y lo que cambies en uno tuyo se queda en él.',
         "prof_default": "Normal",
         "prof_custom": "Propio",
+        "prof_carx": "CarX",
         "wipe_sec": 'Desinstalar',
         "wipe_row": 'Eliminar todos los componentes y los datos',
         "wipe_btn": 'Eliminar',
@@ -5781,6 +5845,9 @@ TR = {
         "nopad_title": 'Mando no encontrado',
         "counter_gain_info": 'Cuánto contravolantea el asistente cuando la trasera se va. Más alto atrapa el derrape antes y con más fuerza, hasta el giro completo; más bajo te deja más del derrape a ti. Con Auto se ajusta para cada coche.',
         "car_detect_info": 'Ajusta la fuerza del asistente al coche que llevas y limita el deslizador al rango adecuado para su tipo: tracción trasera, tracción total o Formula Drift. Tu ajuste se guarda para ese tipo de coche. Desactívalo para usar todo el rango.',
+        "carx_override": "Toma de control estilo CarX",
+        "carx_override_hint": "En un derrape, el contravolante automático toma el mando: el stick apuntando hacia dentro del derrape se ignora y el asistente ya no cede, como el steering assist de CarX. Apagado: se aparta cuando contravolanteas.",
+        "carx_override_info": 'Toma de control estilo CarX. Durante un derrape, el asistente deja de ceder e ignora el stick que apunta hacia dentro del derrape, así que el coche contravolantea solo aunque sigas sosteniendo el lado equivocado; ayudar con el contravolante sigue sumando. Fuera de un derrape no cambia nada.',
         "gyro_info": 'Amortigua el giro del coche como un amortiguador: cuanto más rápido empieza a girar, más se opone el asistente. Más alto mantiene el coche estable; más bajo deja el derrape más vivo.',
         "steer_curve_info": 'Solo actúa en derrape. Ensancha el centro del stick para que los movimientos pequeños den correcciones más finas. Más alto es más preciso en el centro; más bajo, más directo.',
         "reaction_info": 'Cómo trata el asistente tus propias correcciones en derrape. Con 100 pasan al instante; hacia 0 el asistente suaviza los micromovimientos bruscos.',
@@ -5924,6 +5991,9 @@ TR = {
         "car_detect_hint": "乗っている車に合わせてアシスト強度を設定します。後輪駆動は40〜50、Formula Drift の車は25〜35で、スライダーはその10ポイントの範囲だけになります。位置は車の種類ごとに記憶されます。四輪駆動では、前輪が自然に車をまっすぐに戻す浅い角度やドリフトの立ち上がりで、強度をさらに弱めます。全範囲を使う場合はオフにしてください。",
         "mirror_all_buttons": 'すべてのボタンを解放',
         "mirror_all_buttons_hint": 'アシスト作動中にギアやカメラ、メニューのボタンが効かない場合にオンにします。1回の操作が2回入る場合はオフに戻してください。',
+        "rumble": "コントローラーの振動",
+        "rumble_hint": "ゲームの振動をコントローラーに伝えます。オフ：コントローラーは振動しません。",
+        "rumble_info": 'コントローラーの振動。オンにすると、ゲームが仮想パッドに送る振動がコントローラーに伝わります（パッドの入力に負担をかけないよう、1秒に約12回・段階的に）。既定ではオフです。アシストが勝手にパッドを振動させることはありません。',
         "st_waiting": '待機中',
         "st_ingame": '走行中',
         "st_inmenu": 'メニュー',
@@ -5935,6 +6005,7 @@ TR = {
         "profile_hint": '標準と、最大3つの自分のプリセット。＋でスライダーの値に名前を付けて保存します。自分のプリセットを選んだまま変えた値は、そのプリセットに残ります。',
         "prof_default": '標準',
         "prof_custom": 'カスタム',
+        "prof_carx": 'CarX',
         "wipe_sec": 'アンインストール',
         "wipe_row": 'すべてのコンポーネントとアプリデータを削除',
         "wipe_btn": '削除',
@@ -5965,6 +6036,9 @@ TR = {
         "nopad_title": 'コントローラーが見つかりません',
         "counter_gain_info": 'リアが滑り出したときのカウンターの強さです。高いほど早く強く滑りを抑え（最大でフルロック）、低いほどドリフトをあなたに任せます。Auto では車ごとに自動設定されます。',
         "car_detect_info": '乗っている車に合わせてアシストの強さを設定し、スライダーをその車種（後輪駆動、四輪駆動、Formula Drift）に合った範囲に絞ります。調整した値は車種ごとに保存されます。全範囲を使うにはオフにしてください。',
+        "carx_override": "CarX風オーバーライド",
+        "carx_override_hint": "スライド中は自動カウンターステアが主導権を握ります。スライド内側へ向けたスティックは無視され、アシストはもう譲りません（CarX のステアリングアシスト風）。オフ：逆に切るとアシストが譲ります。",
+        "carx_override_info": 'CarX 風オーバーライド。スライド中はアシストが譲るのをやめ、スライド内側へ向けたスティックを無視するので、間違った方向に持ち続けてもクルマが自分でカウンターステアを当てます。カウンターステアと同じ方向の入力はそのまま加算されます。スライド外では何も変わりません。',
         "gyro_info": 'ショックアブソーバーのように車の回転を抑えます。回り始めが速いほど強く打ち消します。高いほど安定し、低いほどドリフトが活発になります。',
         "steer_curve_info": 'ドリフト中だけ働きます。スティックの中央付近を広げ、小さな操作でより細かく修正できるようにします。高いほど中央が精密に、低いほどダイレクトになります。',
         "reaction_info": 'ドリフト中のあなた自身の修正をどう扱うかを決めます。100 ではそのまま即座に反映し、0 に近いほど細かなブレをなめらかにします。',
@@ -6115,6 +6189,9 @@ TR = {
         'car_detect_hint': '为你所驾驶的车辆设置辅助强度：后驱为 40 到 50，Formula Drift 赛车为 25 到 35，滑块随后只覆盖这十个点。你调整的位置会为该类车辆保留。四驱车在小角度和出弯时强度也会减弱，因为前轴会自行把车拉直。关闭此项即可使用全部范围。',
         'mirror_all_buttons': '释放所有按键',
         'mirror_all_buttons_hint': '如果辅助运行时换挡、视角或菜单按键失灵，请打开此项。如果按一次开始触发两次，请再关闭。',
+        'rumble': '手柄震动',
+        'rumble_hint': '把游戏的震动传给你的手柄。关闭：手柄保持静止。',
+        'rumble_info': '手柄震动。开启后，游戏发给虚拟手柄的震动会传给你的手柄（每秒约 12 次、分级发送，以免影响手柄输入）。默认关闭：辅助绝不会自行让手柄震动。',
         'st_waiting': '等待中',
         'st_ingame': '游戏中',
         'st_inmenu': '菜单中',
@@ -6126,6 +6203,7 @@ TR = {
         'profile_hint': '默认预设，以及最多三个自定义预设。+ 会以一个名字保存当前滑块，选中自定义预设时所做的修改都会保存在其中。',
         'prof_default': '默认',
         'prof_custom': '自定义',
+        'prof_carx': 'CarX',
         'wipe_sec': '卸载',
         'wipe_row': '移除所有组件和应用数据',
         'wipe_btn': '移除',
@@ -6156,6 +6234,9 @@ TR = {
         'nopad_title': '未找到手柄',
         'counter_gain_info': '车尾滑出时辅助反打的力度。越高越早、越强地救回漂移，最多打满；越低则把更多的漂移留给你。开启自动适配后，会为每辆车单独设置。',
         'car_detect_info': '为你所驾驶的车辆设置辅助强度，并把滑块收窄到适合该类车辆的范围——后驱、四驱或 Formula Drift。你调整的位置会为该类车辆保留。关闭后即可使用全部范围。',
+        'carx_override': 'CarX 风格接管',
+        'carx_override_hint': '甩尾时由自动反打接管方向：指向甩尾内侧的摇杆会被忽略，辅助也不再让步，类似 CarX 的转向辅助。关闭：当你反向打方向时辅助会让开。',
+        'carx_override_info': 'CarX 风格接管。甩尾时辅助不再让步，并忽略指向甩尾内侧的摇杆，因此即使你一直按错方向，车辆也会自动反打；顺着反打方向打方向仍会叠加。不在甩尾时没有任何变化。',
         'gyro_info': '像减震器一样平复车身旋转：车开始转得越快，辅助的抵抗就越强。越高车身越稳定，能防止突然甩尾；越低漂移越灵动。',
         'steer_curve_info': '仅在漂移中生效。扩大摇杆的中段，让漂移时的小幅动作带来更细腻的修正。越高中心附近越精确；越低摇杆越直接。',
         'reaction_info': '辅助如何处理你在漂移中的修正。为 100 时立即放行；越接近 0，辅助越会把抖动的细微转向平滑成更平稳的路线。',
@@ -6306,6 +6387,9 @@ TR = {
         'car_detect_hint': 'Ustawia siłę asystenta dla auta, którym jedziesz: 40–50 dla napędu na tył, 25–35 dla aut Formula Drift, a suwak obejmuje wtedy tylko te dziesięć punktów. Wybrana wartość jest zapamiętywana dla danego typu auta. Przy napędzie na cztery koła siła maleje też przy małych kątach i przy wyjściu z poślizgu, gdzie przednia oś sama prostuje auto. Wyłącz, aby korzystać z pełnego zakresu.',
         'mirror_all_buttons': 'Zwolnij wszystkie przyciski',
         'mirror_all_buttons_hint': 'Włącz, jeśli biegi, kamera lub przyciski menu przestały działać, gdy działa asystent. Wyłącz z powrotem, jeśli jedno naciśnięcie zaczyna przychodzić podwójnie.',
+        'rumble': 'Wibracje kontrolera',
+        'rumble_hint': 'Przekazuje wibracje gry do Twojego kontrolera. Wył.: kontroler pozostaje nieruchomy.',
+        'rumble_info': 'Wibracje kontrolera. Po włączeniu to, co gra wysyła do wirtualnego pada, trafia do Twojego kontrolera (około 12 razy na sekundę, stopniami, żeby nie obciążać wejścia pada). Domyślnie wyłączone: asystent nigdy nie potrząsa padem sam z siebie.',
         'st_waiting': 'Oczekiwanie',
         'st_ingame': 'W grze',
         'st_inmenu': 'W menu',
@@ -6317,6 +6401,7 @@ TR = {
         'profile_hint': 'Domyślny i do trzech własnych presetów. + zapisuje suwaki pod nazwą, a wszystko, co zmienisz przy wybranym własnym presecie, zostaje w nim zapisane.',
         'prof_default': 'Domyślny',
         'prof_custom': 'Własny',
+        'prof_carx': 'CarX',
         'wipe_sec': 'Odinstaluj',
         'wipe_row': 'Usuń wszystkie komponenty i dane aplikacji',
         'wipe_btn': 'Usuń',
@@ -6347,6 +6432,9 @@ TR = {
         'nopad_title': 'Nie znaleziono kontrolera',
         'counter_gain_info': 'Jak mocno asystent kontruje, gdy tył auta ucieka. Wyżej łapie poślizg wcześniej i mocniej, aż do pełnego skrętu; niżej zostawia więcej poślizgu tobie. Z włączonym Auto wartość jest ustawiana dla każdego auta.',
         'car_detect_info': 'Ustawia siłę asystenta dla auta, którym jedziesz, i zawęża suwak do zakresu pasującego do jego typu – napęd na tył, na cztery koła lub Formula Drift. Wybrana wartość jest zapamiętywana dla danego typu auta. Wyłącz, aby korzystać z pełnego zakresu.',
+        'carx_override': 'Przejęcie w stylu CarX',
+        'carx_override_hint': 'W poślizgu automatyczne kontrowanie przejmuje kierownicę: drążek wychylony w stronę poślizgu jest ignorowany, a asystent nie ustępuje – jak steering assist w CarX. Wył.: ustępuje, gdy kontrujesz w drugą stronę.',
+        'carx_override_info': 'Przejęcie w stylu CarX. W poślizgu asystent przestaje ustępować i ignoruje drążek skierowany w głąb poślizgu, więc auto samo kontruje, nawet gdy trzymasz w złą stronę; wychylenie zgodne z kontrowaniem nadal się dodaje. Poza poślizgiem nic się nie zmienia.',
         'gyro_info': 'Uspokaja obrót auta jak amortyzator: im szybciej auto zaczyna się kręcić, tym mocniej asystent się temu przeciwstawia. Wyżej auto jest stabilniejsze i nie wpada w nagłą nadsterowność; niżej poślizg jest żywszy.',
         'steer_curve_info': 'Działa tylko w poślizgu. Poszerza środek gałki, więc małe ruchy dają precyzyjniejsze korekty w drifcie. Wyżej jest dokładniej przy środku; niżej gałka reaguje bardziej bezpośrednio.',
         'reaction_info': 'Jak asystent traktuje twoje własne korekty w poślizgu. Przy 100 przechodzą od razu; im bliżej 0, tym bardziej asystent wygładza nerwowe mikroruchy w spokojniejszy tor.',
@@ -7444,7 +7532,8 @@ body.t-light{
 /* + first, the driver's own in the middle, Default last. Each is a button
    of its own rather than a stop on a sliding pill: there may be nothing
    selected at all, once the sliders are moved off Default. */
-.prow{display:flex;align-items:center;gap:8px;flex:none}
+.prow{display:flex;align-items:center;justify-content:flex-end;gap:8px;
+      flex:0 1 auto;flex-wrap:wrap;min-width:0}
 .padd{width:20px;height:20px;box-sizing:border-box;border-radius:5px;
       display:flex;align-items:center;justify-content:center;flex:none;
       color:var(--accent);background:var(--btn-hov-bg);
@@ -8209,6 +8298,7 @@ function screenSettings(){
           presetRow() + '</div>';
   SLIDERS.forEach(s => { h += sliderRow(s[0]); });
   h += toggleRow('car_detect', 'car_detect', true);
+  h += toggleRow('carx_override', 'carx_override', true);
   h += '</div></div>';
 
   h += '<div class="reveal"><div class="sec">' + t('interface_sec') + '</div>' +
@@ -8233,6 +8323,7 @@ function screenSettings(){
   h += '<div class="reveal"><div class="sec">' + t('input_sec') + '</div>' +
        '<div class="card">' +
        toggleRow('mirror_all_buttons', 'mirror_all_buttons') +
+       toggleRow('rumble', 'rumble') +
        portRow() + '</div></div>';
 
   /* one line: the version this is, and the check for a newer one */
@@ -8844,6 +8935,8 @@ function presetRow(){
          '<i class="pdel" data-pdel="' + k + '" title="' +
          esc(t('btn_delete')) + '">' + CROSS_SVG + '</i></span>';
   });
+  h += '<span class="pchip" data-pkey="carx">' + esc(t('prof_carx')) +
+       '</span>';
   h += '<span class="pchip" data-pkey="default">' + esc(t('prof_default')) +
        '</span></span>';
   freshSlot = '';
@@ -9281,6 +9374,9 @@ function applyProfile(name){
   const src = storedFor(name);
   const to = Object.assign({}, from, src);
   cfg.profile = name;
+  /* the CarX preset unlocks the strength slider as it slides there, and
+     carries its override; the reply from set_profile confirms both */
+  if (name === 'carx'){ cfg.car_detect = false; cfg.carx_override = true; }
   refresh();
   const t0 = performance.now(), dur = 420;
   const ease = x => x < .5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3)/2;
@@ -11849,6 +11945,7 @@ class Api:
         cfg = self._b.cfg
         if name not in PROFILE_ORDER:
             return {}
+        was = cfg.get("profile")
         if name == "custom":
             values = dict(cfg.get("custom") or {})
         elif name in SLOT_KEYS:
@@ -11857,14 +11954,26 @@ class Api:
                 return {}
         else:
             values = dict(PROFILES.get(name, {}))
-        if cfg.get("profile") == "custom" and name != "custom":
+        if was == "custom" and name != "custom":
             cfg["custom"] = {k: cfg[k] for k, *_ in SLIDERS}
         # only the sliders - a slot also carries its name
         cfg.update({k: values[k] for k, *_ in SLIDERS if k in values})
         cfg["profile"] = name
+        # The CarX preset carries its override with it; it also needs Auto
+        # car adjust off, or the strength slider would be held to the car's
+        # ten-point band instead of the preset's own value.
+        if name == "carx":
+            cfg["carx_override"] = True
+            cfg["car_detect"] = False
+        else:
+            cfg["carx_override"] = False
+            if was == "carx" and name == "default":
+                cfg["car_detect"] = True
         sanitize_config(cfg)
         save_config_soon(cfg)
-        return {k: cfg[k] for k, *_ in SLIDERS}
+        return {**{k: cfg[k] for k, *_ in SLIDERS},
+                "carx_override": cfg["carx_override"],
+                "car_detect": cfg["car_detect"]}
 
     def save_slot(self, label=""):
         """Save what is on the sliders as a new preset under the driver's

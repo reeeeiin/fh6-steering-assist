@@ -274,6 +274,34 @@ def test_rumble_stop_is_never_delayed():
     b._rumble_due(0.9, 0.9, 0.0)
     assert b._rumble_due(0.0, 0.0, 0.001) is True, "stopping must bypass the rate limit"
 
+def test_game_rumble_is_kept_and_noted_for_the_log():
+    """The event log says whether the game talks to the virtual pad at all -
+    the first question when the physical pad stays still."""
+    b = _bridge()
+    notes = []
+    b.events = type("E", (), {"note": lambda self, text: notes.append(text)})()
+    b._rumble_note_t = float("-inf")
+    b._on_game_rumble(62, 125)
+    assert abs(b._game_rumble[0] - 62 / 255.0) < 1e-9
+    assert abs(b._game_rumble[1] - 125 / 255.0) < 1e-9
+    assert len(notes) == 1 and "62" in notes[0] and "125" in notes[0], notes
+    b._on_game_rumble(10, 20)
+    assert len(notes) == 1, "the note is rate limited"
+    b._rumble_note_t -= 6.0
+    b._on_game_rumble(0, 0)
+    assert b._game_rumble == (0.0, 0.0)
+    assert len(notes) == 1, "silence is not noted"
+    b._on_game_rumble(30, 40)
+    assert len(notes) == 2, notes
+
+def test_vibration_toggle_is_in_the_settings_and_off_by_default():
+    html = fa.build_html()
+    assert "toggleRow('rumble', 'rumble')" in html
+    assert fa.DEFAULTS["rumble"] is False
+    for lang in fa.LANG_ORDER:
+        for key in ("rumble", "rumble_hint", "rumble_info"):
+            assert fa.TR[lang].get(key), (lang, key)
+
 def test_version_compare_ignores_component_count():
     assert fa._version_tuple("1.5.230") == fa._version_tuple("1.5.230.0")
     assert fa._version_tuple("1.6") > fa._version_tuple("1.5.230.0")
@@ -3862,7 +3890,7 @@ def test_no_language_is_left_with_english_words():
     them, and words that are spelt the same in that language."""
     keep = {"auto_badge", "drift_drift", "drift_power", "nav_faq",
             "setup_1", "setup_3", "setup_dataout", "setup_ip", "setup_nav2",
-            "setup_where", "sw_dataout"}
+            "setup_where", "sw_dataout", "prof_carx"}
     same = {"de": {"grp_sw", "pad_status", "version_sec"},
             "fr": {"hh_disabled", "interface_sec", "version_sec", "w_angle"},
             "es": {"general_sec", "grp_sw", "hh_disabled", "hh_error",
@@ -3986,6 +4014,65 @@ def test_8bitdo_is_among_the_pads_it_was_tested_on():
     keys = [k for k, _, _ in fa.TESTED_ON]
     assert keys[0] == "8bitdo"
     assert "--brand:#F0278C" in fa._brand_logo("8bitdo")
+
+
+def _slide_run(cfg, stick, frames=150, sign=1.0):
+    a = fa.Assist(dict(cfg))
+    out = 0.0
+    for _ in range(frames):
+        tm = fa.Telemetry(120 / 3.6, 0.0, 0.4 * sign, 0.8 * sign, 0.35 * sign)
+        out = a.update(stick, tm, 1 / 60, brake=0.0, telemetry_alive=True)
+    return out
+
+
+def test_carx_override_keeps_the_wheel_in_a_slide():
+    """With the override on, holding the stick into the slide no longer
+    takes the wheel from the automatic countersteer (CarX-style)."""
+    base = dict(fa.DEFAULTS)
+    hands_off = _slide_run(base, 0.0)
+    ordinary = _slide_run(base, 1.0)          # stick held into the slide
+    assert ordinary > 0.5, ordinary            # the ordinary assist yields
+    over = dict(base, carx_override=True)
+    held = _slide_run(over, 1.0)
+    assert held < 0, f"override let the stick win: {held}"
+    assert abs(held) >= abs(hands_off) - 0.02, (held, hands_off)
+    # steering along with the countersteer still adds
+    helping = _slide_run(over, -1.0)
+    assert abs(helping) >= abs(held) - 1e-6, (helping, held)
+
+
+def test_carx_override_leaves_normal_driving_alone():
+    """Outside a slide the stick passes straight through, override or not."""
+    cfg = dict(fa.DEFAULTS, carx_override=True)
+    a = fa.Assist(cfg)
+    out = 0.0
+    for _ in range(60):
+        out = a.update(0.4, fa.Telemetry(100 / 3.6, 0.0, 0.0, 0.0, 0.0),
+                       1 / 60, brake=0.0, telemetry_alive=True)
+    assert abs(out - 0.4) < 0.02, out
+
+
+def test_carx_profile_carries_override_and_unlocks_strength():
+    api = _api()
+    try:
+        got = api.set_profile("carx")
+        for key, value in fa.PROFILES["carx"].items():
+            assert api._b.cfg[key] == value, key
+            assert got[key] == value, key
+        assert api._b.cfg["profile"] == "carx"
+        assert api._b.cfg["carx_override"] is True
+        assert api._b.cfg["car_detect"] is False
+        assert got["carx_override"] is True and got["car_detect"] is False
+        # going back to Default turns the override off and Auto back on
+        api.set_profile("default")
+        assert api._b.cfg["carx_override"] is False
+        assert api._b.cfg["car_detect"] is True
+        assert api._b.cfg["profile"] == "default"
+        # the toggle can also be used on its own, away from the preset
+        api.set("carx_override", True)
+        assert api._b.cfg["carx_override"] is True
+    finally:
+        _done(api)
 
 
 def main():
