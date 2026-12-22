@@ -2701,6 +2701,12 @@ WIPE_MIN_MS = 2000
 # a guess. If it is wrong, the set below is empty and the wait mistakes our
 # own pad for the driver's.
 VPAD_WAIT_S = 5.0
+# Forza Horizon 5 sends its rumble to XInput slot 0. A virtual pad created
+# while the player's pad already holds slot 0 lands on slot 1 and never
+# receives any of it. The player's pad's USB port is cycled for a moment so
+# the slot comes free for ours; it comes back on the next free slot.
+SLOT0_WAIT_S = 4.0
+PAD_RETURN_S = 6.0
 # Long enough to register that it finished, short enough not to be a
 # wait. The hint under it lands at 320ms, so it is read either way.
 BOOT_DONE_MS = 800
@@ -3688,6 +3694,8 @@ class HidHide:
             if new:
                 self.whitelist_companions()
                 for path in new:
+                    if not self.active:
+                        return fixed
                     self._run("--dev-hide", path)
                     self.hidden.add(path)
                     # written down like everything else we hide, or a
@@ -3701,6 +3709,8 @@ class HidHide:
             # Every pad that is plugged in, whoever hid its HID path: the
             # XInput node above it is what the game reads.
             for path in sorted(present - self.allowed):
+                if not self.active:
+                    return fixed
                 node = self._hide_xinput_of(path)
                 if node:
                     fixed.append(node)
@@ -3713,10 +3723,14 @@ class HidHide:
             # the cloak still on.
             listed = self._already_hidden()
             for path in sorted(self.hidden - listed):
+                if not self.active:
+                    return fixed
                 self._run("--dev-hide", path)
                 fixed.append(path)
                 if hook:
                     hook("hid again, gone from HidHide's list: %s" % path)
+            if not self.active:
+                return fixed
             if not self._cloak_is_on():
                 self._run("--cloak-on")
                 fixed.append("cloak")
@@ -4038,6 +4052,11 @@ class Bridge:
         self.physical_slot = None
         self._game_rumble = (0.0, 0.0)
         self._run = threading.Event()
+        # The sweep loop must be off HidHide before the pad is handed back,
+        # or a sweep still in flight puts a device back on the list after
+        # disengage took it off - left hidden for every other program.
+        self._closing = False
+        self._sweep_thread = None
         self._btn_state = 0
         self._btn_lock_until = [0.0] * 16
         self._prev_events = 0
@@ -4248,7 +4267,8 @@ class Bridge:
             return
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
-        threading.Thread(target=self._sweep_loop, daemon=True).start()
+        self._sweep_thread = threading.Thread(target=self._sweep_loop, daemon=True)
+        self._sweep_thread.start()
         threading.Thread(target=self._rumble_loop, daemon=True).start()
 
     def _demo_loop(self):
@@ -4280,9 +4300,9 @@ class Bridge:
             time.sleep(0.1)
 
     def _sweep_loop(self):
-        while self._run.is_set():
+        while self._run.is_set() and not self._closing:
             for _ in range(int(SWEEP_SEC)):
-                if not self._run.is_set():
+                if not self._run.is_set() or self._closing:
                     return
                 if time.monotonic() - self._game_t >= 2.0:
                     self._game_t = time.monotonic()
@@ -4295,8 +4315,12 @@ class Bridge:
                 if self._watch_slots():
                     break
                 time.sleep(1.0)
+            if self._closing or not self._run.is_set():
+                return
             if self.cfg.get("auto_hide"):
                 fixed = self.hidhide.sweep()
+                if self._closing or not self._run.is_set():
+                    return
                 why = getattr(self, "_heal_due", None)
                 if fixed and self._heal_echo(fixed):
                     self._note("the pad came back from our restart under "
@@ -4354,11 +4378,99 @@ class Bridge:
                                              "ok" if ok else "failed"))
         return ok_all
 
+    def _slot0_devices(self):
+        """The player's pad devices to restart so XInput slot 0 comes free.
+
+        Read from the HidHide list and from Windows itself: auto-hide may be
+        off, and then HidHide never took a picture of the pad for us."""
+        hh = self.hidhide
+        nodes = set(getattr(hh, "xinput_nodes", None) or ())
+        try:
+            present = hh._present_paths()
+        except Exception:
+            present = set()
+        for path in present:
+            try:
+                node = xinput_node_of(_device_ancestors(path))
+            except Exception:
+                node = ""
+            if node:
+                nodes.add(node)
+        return pad_restart_targets(sorted(nodes), nodes)
+
+    def _free_slot_zero(self) -> bool:
+        """Take the player's pad off XInput for a moment so our virtual pad
+        can start on slot 0.
+
+        Forza Horizon 5 sends its rumble to XInput slot 0. A virtual pad
+        created while the player's pad already holds slot 0 lands on slot 1
+        and never receives any of it; with slot 0 free it gets slot 0 and
+        the rumble arrives. Cycling the pad's USB port is the same unplug
+        and plug back in that makes this happen by hand."""
+        try:
+            if 0 not in xinput_connected_slots():
+                return False
+        except Exception:
+            return False
+        devices = self._slot0_devices()
+        if not devices:
+            self._note("XInput slot 0 is taken but the pad has no USB port "
+                       "to cycle - our pad will take the next free slot")
+            return False
+        self._note("restarting the pad so our pad takes XInput slot 0")
+        ok_any = False
+        for dev in devices:
+            try:
+                ok, out = restart_device(dev)
+            except Exception as e:
+                ok, out = False, "%s: %s" % (type(e).__name__, e)
+            ok_any = ok_any or ok
+            self._note("restarted %s: %s" % (dev, out or
+                                             ("ok" if ok else "failed")))
+        if not ok_any:
+            self._note("could not restart the pad - our pad will take the "
+                       "next free slot")
+            return False
+        # The sweep sees the pad come back under new HID names and would
+        # otherwise ask for another restart half a minute later.
+        self._heal_t = time.monotonic()
+        by = time.monotonic() + SLOT0_WAIT_S
+        while time.monotonic() < by:
+            try:
+                if 0 not in xinput_connected_slots():
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.1)
+        self._note("XInput slot 0 is still taken - our pad will take the "
+                   "next free slot")
+        return False
+
+    def _wait_physical_return(self, timeout=PAD_RETURN_S):
+        """After our pad starts on slot 0, wait for the player's pad, which
+        was cycled to free it, to come back on another slot."""
+        if not self.virtual_slots:
+            return None
+        by = time.monotonic() + timeout
+        while time.monotonic() < by:
+            try:
+                others = xinput_connected_slots() - self.virtual_slots
+            except Exception:
+                others = set()
+            if others:
+                return min(others)
+            time.sleep(0.1)
+        return None
+
     def stop(self):
+        self._closing = True
         self._run.clear()
         th = getattr(self, "_thread", None)
         if th is not None:
-            th.join(timeout=3.0)
+            th.join(timeout=8.0)
+        sw = getattr(self, "_sweep_thread", None)
+        if sw is not None and sw is not threading.current_thread():
+            sw.join(timeout=2.0)
         self._dump_log()
 
     def retune_telemetry(self, port: int):
@@ -4739,6 +4851,18 @@ class Bridge:
                 self.boot_error = ("reboot" if self.drivers.installed
                                    else "vigem")
                 return
+            # Forza Horizon 5 sends its rumble to XInput slot 0. Our virtual
+            # pad has to be the one holding it: a pad already on slot 0 is
+            # taken off the bus for a moment, our pad starts on the free
+            # slot, and the player's pad comes back on the next one.
+            restarted_pad = False
+            if not self.hid_mode and 0 in before:
+                if self._free_slot_zero():
+                    restarted_pad = True
+                    try:
+                        before = xinput_connected_slots()
+                    except Exception:
+                        before = set()
             try:
                 pad = vg.VX360Gamepad()
             except Exception as e:
@@ -4767,11 +4891,20 @@ class Bridge:
             self.virtual_slots = set(virtual)
             self.mirror_all = self.hid_mode
             self._recheck_mirror()
+            if restarted_pad:
+                self.physical_slot = self._wait_physical_return()
+            else:
+                self.physical_slot = min(before) if before else None
             # Started with the game already running: it may hold the pad
             # open from before it was hidden, and it has not looked for
             # controllers since our pad appeared. Restarting the pad does
-            # both, as unplugging it and plugging it in would.
-            if (self.bad_order and self.cfg.get("auto_hide")
+            # both, as unplugging it and plugging it in would. When the pad
+            # was just cycled to free slot 0 that restart already happened,
+            # and another one would drop the controller again mid-game.
+            if restarted_pad:
+                if self.bad_order:
+                    self.bad_order = False
+            elif (self.bad_order and self.cfg.get("auto_hide")
                     and self.hidhide.active):
                 # The notice still shows: the restart is quietly done, and
                 # it says what to do if the assist misbehaves all the same.
@@ -4780,8 +4913,7 @@ class Bridge:
             # No pad yet is no reason to hold the window. The loop below
             # finds it the moment it appears, as it does one that dropped
             # out and came back, and the sweep hides it from the game.
-            self.physical_slot = min(before) if before else None
-            missing = not before and not self.hid_mode
+            missing = self.physical_slot is None and not self.hid_mode
             self._note("started %s - %s; our pad on %s, player's on %s; "
                        "hidden from XInput: %s" % (
                 APP_VERSION, self.mode_info or "wired",
@@ -4918,6 +5050,13 @@ class Bridge:
             self.status_code = "error"
             self.status_detail = f"{type(e).__name__}: {e}"[:80]
         finally:
+            # Stop the sweep before handing the pad back: a sweep still in
+            # flight would hide a device again after disengage released it.
+            self._closing = True
+            self._run.clear()
+            sw = getattr(self, "_sweep_thread", None)
+            if sw is not None and sw is not threading.current_thread():
+                sw.join(timeout=6.0)
             self.telemetry.stop()
             self._keep_odo(now=True)
             self.hidhide.disengage()

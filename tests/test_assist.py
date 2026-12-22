@@ -294,6 +294,62 @@ def test_game_rumble_is_kept_and_noted_for_the_log():
     b._on_game_rumble(30, 40)
     assert len(notes) == 2, notes
 
+def test_slot_zero_is_freed_for_the_virtual_pad():
+    """FH5 rumbles XInput slot 0: a pad already there must be cycled so the
+    virtual pad starts on slot 0 instead of slot 1."""
+    b = _bridge()
+    notes = []
+    b.events = type("E", (), {"note": lambda self, text: notes.append(text)})()
+    slots = {0}
+    restarted = []
+    orig = (fa.xinput_connected_slots, fa.restart_device,
+            fa.Bridge._slot0_devices)
+    def fake_restart(dev):
+        restarted.append(dev)
+        slots.clear()
+        return True, "port 3 power-cycled"
+    fa.xinput_connected_slots = lambda: set(slots)
+    fa.restart_device = fake_restart
+    fa.Bridge._slot0_devices = lambda self: [
+        "USB\\VID_2DC8&PID_310B\\7&DBBF90C&0&3"]
+    try:
+        assert b._free_slot_zero() is True
+        assert restarted == ["USB\\VID_2DC8&PID_310B\\7&DBBF90C&0&3"], restarted
+        assert any("slot 0" in n for n in notes), notes
+        restarted.clear()
+        assert b._free_slot_zero() is False, "slot 0 already free: no restart"
+        assert restarted == []
+    finally:
+        fa.xinput_connected_slots, fa.restart_device, \
+            fa.Bridge._slot0_devices = orig
+
+def test_slot_zero_failure_falls_back_to_the_next_free_slot():
+    b = _bridge()
+    notes = []
+    b.events = type("E", (), {"note": lambda self, text: notes.append(text)})()
+    orig = (fa.xinput_connected_slots, fa.restart_device,
+            fa.Bridge._slot0_devices)
+    fa.xinput_connected_slots = lambda: {0}
+    fa.restart_device = lambda dev: (False, "no port")
+    fa.Bridge._slot0_devices = lambda self: ["USB\\X"]
+    try:
+        assert b._free_slot_zero() is False
+        assert any("next free slot" in n for n in notes), notes
+    finally:
+        fa.xinput_connected_slots, fa.restart_device, \
+            fa.Bridge._slot0_devices = orig
+
+def test_physical_pad_found_after_our_pad_takes_slot_zero():
+    b = _bridge()
+    b.virtual_slots = {0}
+    orig = fa.xinput_connected_slots
+    seq = iter([{0}, {0, 1}])
+    fa.xinput_connected_slots = lambda: set(next(seq, {0, 1}))
+    try:
+        assert b._wait_physical_return(timeout=1.0) == 1
+    finally:
+        fa.xinput_connected_slots = orig
+
 def test_vibration_toggle_is_in_the_settings_and_off_by_default():
     html = fa.build_html()
     assert "toggleRow('rumble', 'rumble')" in html
