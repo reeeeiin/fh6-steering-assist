@@ -1476,6 +1476,44 @@ def test_a_letter_on_the_build_does_not_confuse_the_update_check():
     assert fa._version_tuple("2.0.108b") == fa._version_tuple("2.0.108")
 
 
+def test_update_check_looks_at_the_fork():
+    """Updates come from the fork's releases, not the upstream repository."""
+    assert fa.REPO == "minuteman0/fh6-steering-assist"
+    assert fa.LATEST_API == ("https://api.github.com/repos/"
+                             "minuteman0/fh6-steering-assist/releases/latest")
+    assert fa.RELEASES_URL == ("https://github.com/"
+                               "minuteman0/fh6-steering-assist/releases/latest")
+    assert fa.ISSUES_URL == ("https://github.com/"
+                             "minuteman0/fh6-steering-assist/issues/new")
+
+
+def test_update_check_queries_the_fork_release_api():
+    import json
+    seen = {}
+    class _Resp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return json.dumps({"tag_name": "v99.0.0",
+                               "html_url": "https://example.invalid/rel"}).encode()
+    orig = fa.urllib.request.urlopen
+    def fake(req, timeout=0):
+        seen["url"] = req.full_url
+        seen["timeout"] = timeout
+        return _Resp()
+    fa.urllib.request.urlopen = fake
+    try:
+        out = fa.Api.check_update(None)
+        assert seen["url"] == fa.LATEST_API, seen
+        assert "minuteman0/fh6-steering-assist" in seen["url"]
+        assert out["state"] == "available", out
+        assert out["url"] == "https://example.invalid/rel"
+    finally:
+        fa.urllib.request.urlopen = orig
+
+
 def _held_lock(stick, deg=15.0, oppose=False, secs=2.5):
     """Settle into a slide while the driver holds `stick` of lock, and
     report how much correction the assist is still asking for."""

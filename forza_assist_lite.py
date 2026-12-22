@@ -2671,7 +2671,7 @@ THIRD_PARTY = {
     ],
 }
 
-REPO = "reeeeiin/fh6-steering-assist"
+REPO = "minuteman0/fh6-steering-assist"
 LATEST_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_URL = "https://github.com/%s/releases/latest" % REPO
 ISSUES_URL = "https://github.com/%s/issues/new" % REPO
